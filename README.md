@@ -63,7 +63,7 @@ Silpakorn-WC-Map/
 
 ## 🚀 Installation & Setup
 
-To run this project, you will need **Node.js** installed and a **Google Maps API Key**.
+To run this project, you will need **Node.js 22** installed and a **Google Maps API Key**.
 
 ### 1. Clone the repository
 ```bash
