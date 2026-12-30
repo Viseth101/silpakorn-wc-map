@@ -1,5 +1,6 @@
 # <img src="Frontend/assets/silpakorn-icon.png" alt="Silpakorn Logo" width="45" height="45" align="top"> Silpakorn University Sanam Chan Bathroom Map
 
+[![CI](https://github.com/Viseth101/silpakorn-wc-map/actions/workflows/ci.yml/badge.svg)](https://github.com/Viseth101/silpakorn-wc-map/actions/workflows/ci.yml)
 ![MySQL](https://img.shields.io/badge/mysql-%2300f.svg?style=for-the-badge&logo=mysql&logoColor=white)
 ![Cloudinary](https://img.shields.io/badge/Cloudinary-3448C5?style=for-the-badge&logo=Cloudinary&logoColor=white)
 ![JavaScript](https://img.shields.io/badge/javascript-%23323330.svg?style=for-the-badge&logo=javascript&logoColor=%23F7DF1E)
@@ -17,10 +18,10 @@ A full-stack, production-ready mapping application designed to help the Silpakor
 
 * **🌍 Multilingual UI:** Seamlessly switch between English, Thai, Chinese, and Khmer. Features a dynamic typography engine that applies the professional 'Battambang' Google Font specifically for Khmer rendering.
 * **📍 Live Tracking & Smart Directory:** Utilizes `navigator.geolocation.watchPosition()` to track users in real-time, actively updating UI distances and allowing dynamic sorting by "Nearest" (via Haversine formula) as they walk.
-* **📸 Stateless Cloud Storage:** User-submitted images are automatically processed, optimized via `sharp`, and stored on **Cloudinary**, ensuring permanent availability.
-* **🛡️ Secure Admin Dashboard:** A password-protected interface allowing administrators to review, edit, approve, or reject user-submitted places directly on a live map view.
+* **📸 Stateless Cloud Storage:** User-submitted images (JPG, PNG or WebP, up to 5 MB) are checked on the server, then resized by **Cloudinary** (max 1000px wide) and stored there, ensuring permanent availability.
+* **🛡️ Secure Admin Dashboard:** A password-protected interface (signed, HttpOnly session cookie that expires after 2 hours) allowing administrators to review, edit, approve, or reject user-submitted places directly on a live map view.
 * **💎 Glassmorphism Design:** A modern UI inspired by iOS/iPadOS, featuring high-blur vibrancy, deep saturation, and 0.45 opacity for maximum readability over map layers.
-* **🔒 Security:** Uses `helmet` to secure the app by setting various HTTP headers and `express-rate-limit` to prevent brute-force attacks.
+* **🔒 Security:** Uses `helmet` to secure the app by setting various HTTP headers and `express-rate-limit` to limit place submissions and failed admin logins (5 per 15 minutes).
 
 ---
 
@@ -42,7 +43,9 @@ The project is cleanly separated into Frontend and Backend directories:
 ```text
 Silpakorn-WC-Map/
 ├── Backend/
-│   ├── server.js                # Express server with MySQL Pool & Cloudinary logic
+│   ├── app.js                   # Express app: routes, admin session, upload checks
+│   ├── server.js                # Creates the MySQL pool & Cloudinary uploader, starts the server
+│   ├── test/                    # API tests (node:test + supertest)
 │   └── .env                     # Environment variables (Ignored by Git)
 ├── Frontend/
 │   ├── index.html               # Main client-side map UI
@@ -51,7 +54,9 @@ Silpakorn-WC-Map/
 │   ├── script.js                # Client-side map initialization and filtering
 │   ├── utils.js                 # Shared logic (Role checking, distance calculations)
 │   └── assets/                  # Static UI icons & logos
-└── package.json                 # Project configuration
+├── .github/workflows/ci.yml     # Runs the tests on pull requests and pushes to main
+├── .env.example                 # Template for Backend/.env
+└── package.json                 # Root start script (used by Railway)
 ```
 
 ---
@@ -62,8 +67,8 @@ To run this project, you will need **Node.js** installed and a **Google Maps API
 
 ### 1. Clone the repository
 ```bash
-git clone https://github.com/yourusername/Silpakorn-WC-Map.git
-cd Silpakorn-WC-Map
+git clone https://github.com/Viseth101/silpakorn-wc-map.git
+cd silpakorn-wc-map
 ```
 
 ### 2. Install backend dependencies
@@ -74,23 +79,27 @@ npm start
 ```
 Alternatively, for development with live-reloading (`nodemon`):
 ```bash
-npm install
+cd Backend
+npm ci
 npm run dev
 ```
-If you encounter peer dependency issues, you can try:
+Run the tests (no database or Cloudinary account needed):
 ```bash
-npm install --legacy-peer-deps
+cd Backend
+npm test
 ```
 
 ### 3. Environment Setup
-Create a `.env` file inside the `/Backend` directory. Required values:
+Create a `.env` file inside the `/Backend` directory (see `.env.example`). Required values:
 ```ini
 PORT=3000
 GOOGLE_API_KEY=your_google_maps_api_key_here
 DATABASE_URL=mysql://user:pass@host:port/database
 CLOUDINARY_URL=cloudinary://api_key:api_secret@cloud_name
 ADMIN_PASSWORD=your_secure_admin_password
+SESSION_SECRET=your_long_random_session_secret
 ```
+The server refuses to start if `ADMIN_PASSWORD` or `SESSION_SECRET` is missing. In production, also set `NODE_ENV=production` so the admin cookie is only sent over HTTPS.
 
 ### 4. View the app
 Open your browser and navigate to `http://localhost:3000`. 
@@ -100,28 +109,30 @@ To access the admin panel, navigate to `http://localhost:3000/admin.html`.
 
 ## ⚙️ API Endpoints
 
-The backend provides the following REST API endpoints:
+The backend provides the following REST API endpoints. Routes marked 🔒 need an admin login and return `401` without one.
 
 *   `GET /api/config`: Returns the Google Maps API key.
-*   `POST /api/admin-login`: Authenticates an admin user.
+*   `POST /api/admin-login`: Checks the admin password and starts a 2-hour session cookie.
+*   `POST /api/logout`: Ends the admin session.
 *   `GET /wc?lang=<lang>`: Returns a list of approved and pending restrooms in the specified language.
-*   `GET /api/pending`: Returns a list of all pending restrooms.
-*   `GET /api/all-places`: Returns a list of all approved restrooms.
+*   🔒 `GET /api/pending`: Returns a list of all pending restrooms.
+*   🔒 `GET /api/all-places`: Returns a list of all approved restrooms.
 *   `POST /api/submit-place`: Submits a new restroom for admin review.
-*   `POST /api/approve`: Approves a pending restroom.
-*   `POST /api/reject`: Rejects a pending restroom or deletes an approved one.
-*   `POST /api/edit-place`: Edits an existing restroom.
-*   `POST /api/admin-add-place`: Allows an admin to add a new restroom directly.
+*   🔒 `POST /api/approve`: Approves a pending restroom.
+*   🔒 `POST /api/reject`: Rejects a pending restroom or deletes an approved one.
+*   🔒 `POST /api/edit-place`: Edits an existing restroom.
+*   🔒 `POST /api/admin-add-place`: Allows an admin to add a new restroom directly.
 
 ---
 
 ## ⚙️ Technical Highlights (For Developers)
 
 * **DRY Principles:** Shared business logic (such as identifying access roles across four languages and calculating marker colors) is extracted into `utils.js` to ensure the Client Map and Admin Dashboard behave identically.
-* **Memory Leak Prevention:** The backend file system module (`fs.unlink`) actively deletes orphaned image files from the server whenever an admin rejects a pending place or replaces an image.
-* **Failsafe Parsing:** The `readJSON` helper includes robust error catching. If a database file is accidentally corrupted or emptied, it returns a blank array instead of crashing the Node server, preventing widespread outages.
+* **Safe Uploads:** Images stay in memory until every other check passes. Only then are they uploaded to Cloudinary, and if the database save fails afterwards, the uploaded image is deleted again.
+* **Transactions:** A place and its translations are written in one MySQL transaction, so a failure never leaves half a place in the database.
+* **Tested:** `createApp()` takes the database pool and image uploader as arguments, so the API tests run against fakes, without a real database or Cloudinary.
 * **Responsive State Management:** The frontend utilizes advanced CSS transitions, `max-height` calculations, and Javascript mutual exclusion logic to ensure floating action buttons (FABs), legend controls, and bottom-sheet drawers never overlap on mobile devices.
-* **Security:** The backend uses `helmet` to secure the Express app by setting various HTTP headers and `express-rate-limit` to prevent abuse of the submission endpoint.
+* **Security:** The backend uses `helmet` to secure the Express app by setting various HTTP headers and `express-rate-limit` to prevent abuse of the submission and login endpoints.
 
 ---
 
