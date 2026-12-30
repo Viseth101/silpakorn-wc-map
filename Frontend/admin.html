@@ -120,6 +120,7 @@
         .action-btn { padding: 8px 12px; border: none; border-radius: 999px; cursor: pointer; font-size: 12px; font-weight: bold; }
         .btn-backup { background: #10b981; color: white; }
         .btn-add { background: #1b3899; color: white; }
+        .btn-logout { background: #e5e7eb; color: #374151; }
 
         /* Tabs */
         .tabs { display: flex; margin-top: 15px; }
@@ -353,6 +354,7 @@
                     <div class="header-actions">
                         <button class="action-btn btn-backup" onclick="downloadBackup()">📥 Backup</button>
                         <button class="action-btn btn-add" onclick="document.getElementById('addModalOverlay').style.display='flex'; document.getElementById('addImage').value=''; setSectionBackground('addImageSection','');">➕ Add Place</button>
+                        <button class="action-btn btn-logout" onclick="logout()">Logout</button>
                     </div>
                 </div>
 
@@ -423,7 +425,6 @@
     <script src="utils.js"></script>
 
     <script>
-        let sessionPassword = "";
         let map;
         let adminMarkers = [];
         let currentTab = "pending";
@@ -550,17 +551,42 @@
                 });
 
                 if (res.ok) {
-                    sessionPassword = passInput;
+                    document.getElementById("adminPassword").value = "";
                     document.getElementById('loginOverlay').style.display = 'none';
                     document.getElementById('dashboard').style.display = 'flex';
-                    initAdminMap();
-                } else { 
-                    showToast("Incorrect password!", "error"); 
+                    if (map) loadDataForCurrentTab(); // logging in again after a 401: map is already loaded
+                    else initAdminMap();
+                } else if (res.status === 429) {
+                    showToast("Too many failed logins. Try again in 15 minutes.", "error");
+                } else {
+                    showToast("Incorrect password!", "error");
                 }
-            } catch (e) { 
-                console.error("Login error", e); 
+            } catch (e) {
+                console.error("Login error", e);
                 showToast("Network error during login.", "error");
             }
+        }
+
+        function showLogin(message) {
+            ['dashboard', 'editModalOverlay', 'addModalOverlay'].forEach(id => document.getElementById(id).style.display = 'none');
+            document.getElementById('loginOverlay').style.display = 'flex';
+            if (message) showToast(message, "error");
+        }
+
+        // fetch for admin routes: the session cookie is sent automatically (same origin).
+        async function adminFetch(url, options) {
+            const res = await fetch(url, options);
+            if (res.status === 401) {
+                showLogin("Session expired. Please log in again.");
+                return new Promise(() => {}); // never settles, so callers don't show a second error toast
+            }
+            return res;
+        }
+
+        async function logout() {
+            try { await fetch('/api/logout', { method: 'POST' }); } catch (e) { console.error("Logout error", e); }
+            showLogin();
+            showToast("Logged out.", "success");
         }
 
         document.getElementById("adminPassword").addEventListener("keypress", (e) => {
@@ -615,7 +641,7 @@
 
         async function fetchPending() {
             try {
-                const res = await fetch('/api/pending');
+                const res = await adminFetch('/api/pending');
                 if (!res.ok) {
                     throw new Error(`Failed to fetch pending places (${res.status})`);
                 }
@@ -629,7 +655,7 @@
 
         async function fetchAllPlaces() {
             try {
-                const res = await fetch('/api/all-places');
+                const res = await adminFetch('/api/all-places');
                 if (!res.ok) {
                     throw new Error(`Failed to fetch places (${res.status})`);
                 }
@@ -752,9 +778,9 @@
             if (!confirm(`Are you sure you want to ${action === 'reject' ? 'delete/reject' : 'approve'} this Place?`)) return;
 
             try {
-                const res = await fetch(`/api/${action}`, {
+                const res = await adminFetch(`/api/${action}`, {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ id: id, password: sessionPassword })
+                    body: JSON.stringify({ id: id })
                 });
                 
                 if (res.ok) { 
@@ -772,7 +798,7 @@
 
         async function downloadBackup() {
             try {
-                const res = await fetch('/api/all-places');
+                const res = await adminFetch('/api/all-places');
                 const data = await res.json();
                 const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
                 const url = window.URL.createObjectURL(blob);
@@ -880,7 +906,6 @@
 
             const imageElem = document.getElementById('editImage');
             const form = new FormData();
-            form.append('password', sessionPassword);
             form.append('id', parseInt(document.getElementById('editId').value));
             form.append('names', JSON.stringify(namesObj));
             form.append('operatingHours', openTime);
@@ -894,7 +919,7 @@
             if (imageElem && imageElem.files[0]) form.append('image', imageElem.files[0]);
 
             try {
-                const res = await fetch('/api/edit-place', { method: 'POST', body: form });
+                const res = await adminFetch('/api/edit-place', { method: 'POST', body: form });
                 if (res.ok) { 
                     closeEditModal(); 
                     showToast("Place updated!", "success"); 
@@ -943,7 +968,6 @@
 
             const imageElem = document.getElementById('addImage');
             const form = new FormData();
-            form.append('password', sessionPassword);
             form.append('names', JSON.stringify(namesObj));
             form.append('operatingHours', openTime);
             
@@ -956,7 +980,7 @@
             if (imageElem.files[0]) form.append('image', imageElem.files[0]);
 
             try {
-                const res = await fetch('/api/admin-add-place', { method: 'POST', body: form });
+                const res = await adminFetch('/api/admin-add-place', { method: 'POST', body: form });
                 if (res.ok) {
                     document.getElementById('addModalOverlay').style.display = 'none';
                     document.getElementById('addNameEn').value = ""; document.getElementById('addNameTh').value = "";
