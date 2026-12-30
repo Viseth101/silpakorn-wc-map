@@ -1,11 +1,9 @@
 // === Imports & Configuration ===
 require("dotenv").config();
-const multer = require("multer");
 const path = require("path");
 
 // 🌟 NEW: Cloudinary & MySQL packages
 const cloudinary = require("cloudinary").v2;
-const { CloudinaryStorage } = require("multer-storage-cloudinary");
 const mysql = require("mysql2/promise");
 
 const { createApp } = require("./app");
@@ -24,22 +22,22 @@ const pool = mysql.createPool({
 
 // === Cloudinary Setup ===
 // Cloudinary automatically uses the CLOUDINARY_URL in your .env file
-const storage = new CloudinaryStorage({
-    cloudinary: cloudinary,
-    params: {
-        folder: "silpakorn_wc", // Creates a folder in your Cloudinary account
-        allowed_formats: ["jpg", "jpeg", "png", "webp"],
-        transformation: [{ width: 1000, crop: "limit" }] // Automatically optimizes huge photos!
-    },
-});
-const upload = multer({
-    storage: storage,
-    limits: { fileSize: 5 * 1024 * 1024 } // 5MB Limit
-});
+function uploadImage(buffer) {
+    return new Promise((resolve, reject) => {
+        cloudinary.uploader.upload_stream({
+            folder: "silpakorn_wc", // Creates a folder in your Cloudinary account
+            allowed_formats: ["jpg", "jpeg", "png", "webp"],
+            transformation: [{ width: 1000, crop: "limit" }] // Automatically optimizes huge photos!
+        }, (err, result) => err ? reject(err) : resolve({ url: result.secure_url, publicId: result.public_id }))
+            .end(buffer);
+    });
+}
+const deleteImage = (publicId) => cloudinary.uploader.destroy(publicId);
 
 const app = createApp({
     pool,
-    uploadImage: upload.single('image'),
+    uploadImage,
+    deleteImage,
     config: {
         adminPassword: process.env.ADMIN_PASSWORD,
         sessionSecret: process.env.SESSION_SECRET,

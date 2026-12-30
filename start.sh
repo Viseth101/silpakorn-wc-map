@@ -3,5 +3,5 @@
 # used by Railway/Railpack when project root is the repo
 
 cd Backend || exit 1
-npm install --omit=dev
+npm ci --omit=dev
 npm run start

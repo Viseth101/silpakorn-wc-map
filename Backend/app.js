@@ -5,6 +5,7 @@ const fsSync = require("fs");
 const crypto = require("crypto");
 const rateLimit = require("express-rate-limit");
 const cookieSession = require("cookie-session");
+const multer = require("multer");
 
 const SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
 
@@ -35,7 +36,31 @@ function checkAccessRole(accessText) {
     return "all";
 }
 
-function createApp({ pool, uploadImage, config }) {
+// === Image Uploads ===
+const BAD_IMAGE = "Image must be a JPG, PNG or WebP file under 5 MB.";
+const imageParser = multer({
+    storage: multer.memoryStorage(), // nothing leaves the server until the route's checks pass
+    limits: { fileSize: 5 * 1024 * 1024, files: 1 }
+}).single("image");
+
+// Trust the file's bytes, not its name or the browser's claimed type.
+function isImage(buf) {
+    const jpeg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const png = buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const webp = buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP";
+    return jpeg || png || webp;
+}
+
+function parseImage(req, res, next) {
+    imageParser(req, res, (err) => {
+        if (err instanceof multer.MulterError) return res.status(400).json({ error: BAD_IMAGE });
+        if (err) return next(err);
+        if (req.file && !isImage(req.file.buffer)) return res.status(400).json({ error: BAD_IMAGE });
+        next();
+    });
+}
+
+function createApp({ pool, uploadImage, deleteImage, config }) {
     if (!config.adminPassword) throw new Error("ADMIN_PASSWORD is not set. Refusing to start.");
     if (!config.sessionSecret) throw new Error("SESSION_SECRET is not set. Refusing to start.");
 
@@ -78,6 +103,25 @@ function createApp({ pool, uploadImage, config }) {
         }
         req.session = null;
         res.status(401).json({ error: "Unauthorized" });
+    }
+
+    // Call only after all request checks pass. Uploads the image, then runs `save` in a
+    // transaction; if the DB work fails, the uploaded image is deleted again.
+    async function saveWithImage(file, save) {
+        const image = file ? await uploadImage(file.buffer) : null;
+        let connection;
+        try {
+            connection = await pool.getConnection();
+            await connection.beginTransaction();
+            await save(connection, image ? image.url : "");
+            await connection.commit();
+        } catch (err) {
+            if (connection) await connection.rollback().catch((e) => console.error("Rollback failed:", e));
+            if (image) await deleteImage(image.publicId).catch((e) => console.error("Failed to delete orphan image:", image.publicId, e));
+            throw err;
+        } finally {
+            if (connection) connection.release();
+        }
     }
 
     if (config.frontendPath && fsSync.existsSync(config.frontendPath)) {
@@ -194,11 +238,8 @@ function createApp({ pool, uploadImage, config }) {
     });
 
     // 🌟 2. SUBMIT NEW PLACE (With Cloudinary!)
-    app.post("/api/submit-place", submitLimiter, uploadImage, async (req, res) => {
-        const connection = await pool.getConnection(); // Get a dedicated connection for transactions
+    app.post("/api/submit-place", submitLimiter, parseImage, async (req, res) => {
         try {
-            await connection.beginTransaction();
-
             let { lat, lng } = req.body;
             lat = parseFloat(lat); lng = parseFloat(lng);
             if (isNaN(lat) || isNaN(lng) || !isWithinCampus(lat, lng)) {
@@ -215,35 +256,30 @@ function createApp({ pool, uploadImage, config }) {
             } catch (parseErr) {
                 throw new Error("Invalid names payload.");
             }
-        
-            // 🚀 req.file.path is now a Cloudinary URL!
-            const imgUrl = req.file ? req.file.path : "";
+            if (!namesObj || typeof namesObj !== "object") throw new Error("Invalid names payload.");
 
-            // 1. Insert into Main Table
-            const [result] = await connection.execute(
-                `INSERT INTO restrooms (lat, lng, operating_hours, access_type, img_url, is_pending) VALUES (?, ?, ?, ?, ?, true)`,
-                [lat, lng, openTime, accessType, imgUrl]
-            );
-            const newId = result.insertId;
+            await saveWithImage(req.file, async (connection, imgUrl) => {
+                // 1. Insert into Main Table
+                const [result] = await connection.execute(
+                    `INSERT INTO restrooms (lat, lng, operating_hours, access_type, img_url, is_pending) VALUES (?, ?, ?, ?, ?, true)`,
+                    [lat, lng, openTime, accessType, imgUrl]
+                );
+                const newId = result.insertId;
 
-            // 2. Insert Translations
-            for (const [lang, name] of Object.entries(namesObj)) {
-                if (name && name.trim() !== "") {
-                    const langNote = (lang === 'en') ? note : ""; // Attach note to English row for simplicity
-                    await connection.execute(
-                        `INSERT INTO restroom_translations (restroom_id, language_code, name, note) VALUES (?, ?, ?, ?)`,
-                        [newId, lang, sanitizeInput(name), langNote]
-                    );
+                // 2. Insert Translations
+                for (const [lang, name] of Object.entries(namesObj)) {
+                    if (name && name.trim() !== "") {
+                        const langNote = (lang === 'en') ? note : ""; // Attach note to English row for simplicity
+                        await connection.execute(
+                            `INSERT INTO restroom_translations (restroom_id, language_code, name, note) VALUES (?, ?, ?, ?)`,
+                            [newId, lang, sanitizeInput(name), langNote]
+                        );
+                    }
                 }
-            }
-
-            await connection.commit();
+            });
             res.status(200).json({ message: "Place saved and marked as pending!" });
         } catch (err) {
-            await connection.rollback();
             res.status(500).json({ error: err.message || "Failed to submit place" });
-        } finally {
-            connection.release();
         }
     });
 
@@ -263,16 +299,13 @@ function createApp({ pool, uploadImage, config }) {
         } catch (err) { res.status(500).json({ error: "Server error during deletion." }); }
     });
 
-    app.post("/api/edit-place", requireAdmin, uploadImage, async (req, res) => {
-        const connection = await pool.getConnection();
+    app.post("/api/edit-place", requireAdmin, parseImage, async (req, res) => {
         try {
-            await connection.beginTransaction();
             const { id, names, operatingHours, access, note, lat, lng } = req.body;
-        
-            // 1. Update Core Details
+
             let updateQuery = `UPDATE restrooms SET operating_hours=?, access_type=?`;
             let params = [sanitizeInput(operatingHours), checkAccessRole(access)];
-        
+
             if (lat !== undefined && lng !== undefined) {
                 const parsedLat = parseFloat(lat);
                 const parsedLng = parseFloat(lng);
@@ -282,44 +315,40 @@ function createApp({ pool, uploadImage, config }) {
                 updateQuery += `, lat=?, lng=?`;
                 params.push(parsedLat, parsedLng);
             }
-            if (req.file) {
-                updateQuery += `, img_url=?`;
-                params.push(req.file.path); // Save new Cloudinary URL
-            }
-        
-            updateQuery += ` WHERE id=?`;
-            params.push(id);
-        
-            await connection.execute(updateQuery, params);
 
-            // 2. Wipe old translations and insert updated ones
-            await connection.execute(`DELETE FROM restroom_translations WHERE restroom_id=?`, [id]);
-        
             const namesObj = typeof names === 'string' ? JSON.parse(names) : names;
-            for (const [lang, name] of Object.entries(namesObj)) {
-                if (name && name.trim() !== "") {
-                    const langNote = (lang === 'en') ? sanitizeInput(note) : "";
-                    await connection.execute(
-                        `INSERT INTO restroom_translations (restroom_id, language_code, name, note) VALUES (?, ?, ?, ?)`,
-                        [id, lang, sanitizeInput(name), langNote]
-                    );
-                }
-            }
+            if (!namesObj || typeof namesObj !== "object") throw new Error("Invalid names payload.");
 
-            await connection.commit();
+            await saveWithImage(req.file, async (connection, imgUrl) => {
+                // 1. Update Core Details
+                if (imgUrl) {
+                    updateQuery += `, img_url=?`;
+                    params.push(imgUrl); // Save new Cloudinary URL
+                }
+                updateQuery += ` WHERE id=?`;
+                params.push(id);
+                await connection.execute(updateQuery, params);
+
+                // 2. Wipe old translations and insert updated ones
+                await connection.execute(`DELETE FROM restroom_translations WHERE restroom_id=?`, [id]);
+                for (const [lang, name] of Object.entries(namesObj)) {
+                    if (name && name.trim() !== "") {
+                        const langNote = (lang === 'en') ? sanitizeInput(note) : "";
+                        await connection.execute(
+                            `INSERT INTO restroom_translations (restroom_id, language_code, name, note) VALUES (?, ?, ?, ?)`,
+                            [id, lang, sanitizeInput(name), langNote]
+                        );
+                    }
+                }
+            });
             res.status(200).json({ message: "Place updated successfully." });
         } catch (err) {
-            await connection.rollback();
-            res.status(500).json({ error: "Server error during edit." }); 
-        } finally {
-            connection.release();
+            res.status(500).json({ error: "Server error during edit." });
         }
     });
 
-    app.post("/api/admin-add-place", requireAdmin, uploadImage, async (req, res) => {
-        const connection = await pool.getConnection();
+    app.post("/api/admin-add-place", requireAdmin, parseImage, async (req, res) => {
         try {
-            await connection.beginTransaction();
             let { lat, lng } = req.body;
             lat = parseFloat(lat);
             lng = parseFloat(lng);
@@ -329,31 +358,27 @@ function createApp({ pool, uploadImage, config }) {
             const openTime = sanitizeInput(req.body.operatingHours);
             const accessType = checkAccessRole(req.body.access);
             const note = sanitizeInput(req.body.note);
-            const imgUrl = req.file ? req.file.path : "";
             const namesObj = typeof req.body.names === 'string' ? JSON.parse(req.body.names) : req.body.names;
+            if (!namesObj || typeof namesObj !== "object") throw new Error("Invalid names payload.");
 
-            const [result] = await connection.execute(
-                `INSERT INTO restrooms (lat, lng, operating_hours, access_type, img_url, is_pending) VALUES (?, ?, ?, ?, ?, false)`,
-                [lat, lng, openTime, accessType, imgUrl]
-            );
-        
-            for (const [lang, name] of Object.entries(namesObj)) {
-                if (name && name.trim() !== "") {
-                    const langNote = (lang === 'en') ? note : "";
-                    await connection.execute(
-                        `INSERT INTO restroom_translations (restroom_id, language_code, name, note) VALUES (?, ?, ?, ?)`,
-                        [result.insertId, lang, sanitizeInput(name), langNote]
-                    );
+            await saveWithImage(req.file, async (connection, imgUrl) => {
+                const [result] = await connection.execute(
+                    `INSERT INTO restrooms (lat, lng, operating_hours, access_type, img_url, is_pending) VALUES (?, ?, ?, ?, ?, false)`,
+                    [lat, lng, openTime, accessType, imgUrl]
+                );
+                for (const [lang, name] of Object.entries(namesObj)) {
+                    if (name && name.trim() !== "") {
+                        const langNote = (lang === 'en') ? note : "";
+                        await connection.execute(
+                            `INSERT INTO restroom_translations (restroom_id, language_code, name, note) VALUES (?, ?, ?, ?)`,
+                            [result.insertId, lang, sanitizeInput(name), langNote]
+                        );
+                    }
                 }
-            }
-
-            await connection.commit();
+            });
             res.status(200).json({ message: "Place added to database!" });
-        } catch (err) { 
-            await connection.rollback();
-            res.status(500).json({ error: "Server error adding place." }); 
-        } finally {
-            connection.release();
+        } catch (err) {
+            res.status(500).json({ error: "Server error adding place." });
         }
     });
 

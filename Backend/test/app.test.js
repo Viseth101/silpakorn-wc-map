@@ -1,15 +1,18 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const request = require("supertest");
-const multer = require("multer");
 const { createApp } = require("../app");
 
 // Fake mysql2 pool: records every call, returns canned rows.
-function fakePool({ rows = [] } = {}) {
+function fakePool({ rows = [], failExecute = false } = {}) {
     const calls = { query: [], execute: [], tx: [] };
     const connection = {
         beginTransaction: async () => { calls.tx.push("begin"); },
-        execute: async (sql, params) => { calls.execute.push({ sql, params }); return [{ insertId: 42 }]; },
+        execute: async (sql, params) => {
+            calls.execute.push({ sql, params });
+            if (failExecute) throw new Error("db down");
+            return [{ insertId: 42 }];
+        },
         commit: async () => { calls.tx.push("commit"); },
         rollback: async () => { calls.tx.push("rollback"); },
         release: () => { calls.tx.push("release"); },
@@ -23,18 +26,22 @@ function fakePool({ rows = [] } = {}) {
 
 const TEST_CONFIG = { adminPassword: "test-pw", sessionSecret: "test-session-secret" };
 
-// Memory storage instead of Cloudinary; still parses the multipart body like the real one.
-function makeApp(pool, uploadImage = multer().single("image")) {
-    return createApp({ pool, uploadImage, config: TEST_CONFIG });
+// Fake Cloudinary: records uploads and deletes.
+function fakeImages() {
+    const calls = { upload: [], delete: [] };
+    return {
+        calls,
+        uploadImage: async (buffer) => { calls.upload.push(buffer); return { url: FAKE_IMG_URL, publicId: "silpakorn_wc/fake" }; },
+        deleteImage: async (publicId) => { calls.delete.push(publicId); },
+    };
+}
+const FAKE_IMG_URL = "https://res.cloudinary.test/silpakorn_wc/fake.jpg";
+
+function makeApp(pool, images = fakeImages(), config = TEST_CONFIG) {
+    return createApp({ pool, uploadImage: images.uploadImage, deleteImage: images.deleteImage, config });
 }
 
-// Upload middleware that records whether it ran.
-function spyUpload() {
-    const real = multer().single("image");
-    const spy = (req, res, next) => { spy.calls++; real(req, res, next); };
-    spy.calls = 0;
-    return spy;
-}
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
 
 test("GET /wc returns the public map list in the requested language", async () => {
     const { pool, calls } = fakePool({
@@ -91,7 +98,7 @@ test("POST /api/submit-place rejects a place outside campus", async () => {
 
     assert.deepEqual(res.body, { error: "Invalid or out of bounds coordinates." });
     assert.equal(calls.execute.length, 0);
-    assert.deepEqual(calls.tx, ["begin", "rollback", "release"]);
+    assert.deepEqual(calls.tx, [], "validation runs before any DB connection");
 });
 
 // ==========================================
@@ -144,13 +151,13 @@ test("a request without a login never uploads an image", async (t) => {
     for (const route of ["/api/edit-place", "/api/admin-add-place"]) {
         await t.test(`POST ${route}`, async () => {
             const { pool } = fakePool();
-            const upload = spyUpload();
-            await request(makeApp(pool, upload)).post(route)
+            const images = fakeImages();
+            await request(makeApp(pool, images)).post(route)
                 .field("id", "1").field("names", JSON.stringify({ en: "X" }))
                 .field("lat", "13.8188").field("lng", "100.0402")
-                .attach("image", Buffer.from("fake-jpeg"), "photo.jpg")
+                .attach("image", JPEG, "photo.jpg")
                 .expect(401);
-            assert.equal(upload.calls, 0, "upload middleware ran before the login check");
+            assert.equal(images.calls.upload.length, 0, "image uploaded before the login check");
         });
     }
 });
@@ -173,7 +180,7 @@ test("createApp refuses to start without ADMIN_PASSWORD or SESSION_SECRET", asyn
     };
     for (const [name, config] of Object.entries(cases)) {
         await t.test(name, () => {
-            assert.throws(() => createApp({ pool, uploadImage: multer().single("image"), config }));
+            assert.throws(() => createApp({ pool, ...fakeImages(), config }));
         });
     }
 });
@@ -201,7 +208,7 @@ test("login sets an HttpOnly, SameSite=Strict session cookie and unlocks admin r
 });
 
 test("Secure cookie when secureCookies is on (production behind Railway's HTTPS proxy)", async () => {
-    const app = createApp({ pool: fakePool().pool, uploadImage: multer().single("image"), config: { ...TEST_CONFIG, secureCookies: true } });
+    const app = makeApp(fakePool().pool, fakeImages(), { ...TEST_CONFIG, secureCookies: true });
     const res = await request(app).post("/api/admin-login")
         .set("X-Forwarded-Proto", "https")
         .send({ password: TEST_CONFIG.adminPassword })
@@ -230,4 +237,100 @@ test("logout ends the session", async () => {
     await agent.get("/api/pending").expect(200);
     await agent.post("/api/logout").expect(200);
     await agent.get("/api/pending").expect(401);
+});
+
+// ==========================================
+// Image uploads
+// ==========================================
+
+function submitForm(app, { lat = "13.8188", lng = "100.0402" } = {}) {
+    return request(app).post("/api/submit-place")
+        .field("names", JSON.stringify({ en: "Science WC" }))
+        .field("lat", lat).field("lng", lng);
+}
+
+test("a valid image is uploaded once and its URL saved", async () => {
+    const { pool, calls } = fakePool();
+    const images = fakeImages();
+    await submitForm(makeApp(pool, images)).attach("image", JPEG, "photo.jpg").expect(200);
+
+    assert.equal(images.calls.upload.length, 1);
+    assert.ok(images.calls.upload[0].equals(JPEG), "uploads the received bytes");
+    assert.equal(calls.execute[0].params[4], FAKE_IMG_URL);
+    assert.deepEqual(images.calls.delete, []);
+});
+
+test("PNG and WebP are accepted too", async (t) => {
+    const files = {
+        "photo.png": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]),
+        "photo.webp": Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBPVP8 ")]),
+    };
+    for (const [name, bytes] of Object.entries(files)) {
+        await t.test(name, async () => {
+            const images = fakeImages();
+            await submitForm(makeApp(fakePool().pool, images)).attach("image", bytes, name).expect(200);
+            assert.equal(images.calls.upload.length, 1);
+        });
+    }
+});
+
+test("a file that is not really an image is rejected with 400 and never uploaded", async () => {
+    const { pool, calls } = fakePool();
+    const images = fakeImages();
+    const res = await submitForm(makeApp(pool, images))
+        .attach("image", Buffer.from("<script>alert(1)</script>"), { filename: "photo.jpg", contentType: "image/jpeg" })
+        .expect(400);
+
+    assert.match(res.body.error, /JPG, PNG or WebP/);
+    assert.equal(images.calls.upload.length, 0);
+    assert.deepEqual(calls.tx, []);
+});
+
+test("an image over 5 MB is rejected with 400 and never uploaded", async () => {
+    const images = fakeImages();
+    const big = Buffer.concat([JPEG, Buffer.alloc(5 * 1024 * 1024)]);
+    const res = await submitForm(makeApp(fakePool().pool, images)).attach("image", big, "big.jpg").expect(400);
+
+    assert.match(res.body.error, /under 5 MB/);
+    assert.equal(images.calls.upload.length, 0);
+});
+
+test("an image is not uploaded when other checks fail", async () => {
+    const images = fakeImages();
+    await submitForm(makeApp(fakePool().pool, images), { lat: "13.7563", lng: "100.5018" })
+        .attach("image", JPEG, "photo.jpg")
+        .expect(500);
+    assert.equal(images.calls.upload.length, 0);
+});
+
+test("the uploaded image is deleted again if saving to the database fails", async () => {
+    const { pool, calls } = fakePool({ failExecute: true });
+    const images = fakeImages();
+    await submitForm(makeApp(pool, images)).attach("image", JPEG, "photo.jpg").expect(500);
+
+    assert.equal(images.calls.upload.length, 1);
+    assert.deepEqual(images.calls.delete, ["silpakorn_wc/fake"]);
+    assert.deepEqual(calls.tx, ["begin", "rollback", "release"]);
+});
+
+test("logged-in admin uploads: add-place saves the image, edit-place skips upload on bad coordinates", async () => {
+    const { pool, calls } = fakePool();
+    const images = fakeImages();
+    const agent = request.agent(makeApp(pool, images));
+    await agent.post("/api/admin-login").send({ password: TEST_CONFIG.adminPassword }).expect(200);
+
+    await agent.post("/api/admin-add-place")
+        .field("names", JSON.stringify({ en: "Admin WC" }))
+        .field("lat", "13.8188").field("lng", "100.0402")
+        .attach("image", JPEG, "photo.jpg")
+        .expect(200);
+    assert.equal(images.calls.upload.length, 1);
+    assert.equal(calls.execute[0].params[4], FAKE_IMG_URL);
+
+    await agent.post("/api/edit-place")
+        .field("id", "1").field("names", JSON.stringify({ en: "Admin WC" }))
+        .field("lat", "0").field("lng", "0")
+        .attach("image", JPEG, "photo.jpg")
+        .expect(500);
+    assert.equal(images.calls.upload.length, 1, "no second upload");
 });
