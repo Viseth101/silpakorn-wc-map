@@ -4,12 +4,19 @@ const request = require("supertest");
 const { createApp } = require("../app");
 
 // Fake mysql2 pool: records every call, returns canned rows.
-function fakePool({ rows = [], failExecute = false } = {}) {
+// dbErrors: error codes thrown, in order, by the next query/execute calls (like a sleeping DB).
+function fakePool({ rows = [], failExecute = false, dbErrors = [] } = {}) {
     const calls = { query: [], execute: [], tx: [] };
+    const pending = [...dbErrors];
+    const maybeFail = () => {
+        const code = pending.shift();
+        if (code) throw Object.assign(new Error(`fake ${code}`), { code });
+    };
     const connection = {
         beginTransaction: async () => { calls.tx.push("begin"); },
         execute: async (sql, params) => {
             calls.execute.push({ sql, params });
+            maybeFail();
             if (failExecute) throw new Error("db down");
             return [{ insertId: 42 }];
         },
@@ -18,13 +25,13 @@ function fakePool({ rows = [], failExecute = false } = {}) {
         release: () => { calls.tx.push("release"); },
     };
     const pool = {
-        query: async (sql, params) => { calls.query.push({ sql, params }); return [rows]; },
+        query: async (sql, params) => { calls.query.push({ sql, params }); maybeFail(); return [rows]; },
         getConnection: async () => connection,
     };
     return { pool, calls };
 }
 
-const TEST_CONFIG = { adminPassword: "test-pw", sessionSecret: "test-session-secret" };
+const TEST_CONFIG = { adminPassword: "test-pw", sessionSecret: "test-session-secret", dbRetryDelayMs: 0 };
 
 // Fake Cloudinary: records uploads and deletes.
 function fakeImages() {
@@ -333,4 +340,53 @@ test("logged-in admin uploads: add-place saves the image, edit-place skips uploa
         .attach("image", JPEG, "photo.jpg")
         .expect(500);
     assert.equal(images.calls.upload.length, 1, "no second upload");
+});
+
+// ==========================================
+// Sleeping database: retry reads, never writes
+// ==========================================
+
+test("GET /wc works after one lost connection", async (t) => {
+    t.mock.method(console, "warn", () => {});
+    const { pool, calls } = fakePool({ rows: [], dbErrors: ["PROTOCOL_CONNECTION_LOST"] });
+    await request(makeApp(pool)).get("/wc").expect(200);
+    assert.equal(calls.query.length, 2);
+});
+
+test("admin reads retry connection errors too", async (t) => {
+    t.mock.method(console, "warn", () => {});
+    for (const route of ["/api/pending", "/api/all-places"]) {
+        await t.test(route, async () => {
+            const { pool, calls } = fakePool({ dbErrors: ["ECONNREFUSED"] }); // login never queries the DB
+            const agent = request.agent(makeApp(pool));
+            await agent.post("/api/admin-login").send({ password: TEST_CONFIG.adminPassword }).expect(200);
+            await agent.get(route).expect(200);
+            assert.equal(calls.query.length, 2);
+        });
+    }
+});
+
+test("reads give up after 4 retries", async (t) => {
+    t.mock.method(console, "warn", () => {});
+    t.mock.method(console, "error", () => {});
+    const { pool, calls } = fakePool({ dbErrors: Array(10).fill("ECONNRESET") });
+    await request(makeApp(pool)).get("/wc").expect(500);
+    assert.equal(calls.query.length, 5, "1 try + 4 retries");
+});
+
+test("reads do not retry SQL errors", async (t) => {
+    t.mock.method(console, "error", () => {});
+    const { pool, calls } = fakePool({ dbErrors: ["ER_PARSE_ERROR"] });
+    await request(makeApp(pool)).get("/wc").expect(500);
+    assert.equal(calls.query.length, 1);
+});
+
+test("a write is not retried after a lost connection", async () => {
+    const { pool, calls } = fakePool({ dbErrors: ["PROTOCOL_CONNECTION_LOST"] });
+    await request(makeApp(pool)).post("/api/submit-place")
+        .field("names", JSON.stringify({ en: "Science WC" }))
+        .field("lat", "13.8188").field("lng", "100.0402")
+        .expect(500);
+    assert.equal(calls.execute.length, 1, "INSERT attempted exactly once");
+    assert.deepEqual(calls.tx, ["begin", "rollback", "release"]);
 });

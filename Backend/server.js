@@ -17,7 +17,9 @@ const pool = mysql.createPool({
     uri: process.env.DATABASE_URL,
     waitForConnections: true,
     connectionLimit: 10,
-    queueLimit: 0
+    queueLimit: 0,
+    // Railway's MySQL uses a self-signed certificate: the connection is encrypted, but the certificate is not verified.
+    ssl: { rejectUnauthorized: false }
 });
 
 // === Cloudinary Setup ===

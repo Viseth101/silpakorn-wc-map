@@ -60,12 +60,31 @@ function parseImage(req, res, next) {
     });
 }
 
+// === Database Read Retry ===
+// The database sleeps when idle, so the first query after a pause can lose or be refused its connection.
+const RETRYABLE_DB_ERRORS = new Set(["PROTOCOL_CONNECTION_LOST", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"]);
+const DB_READ_RETRIES = 4;
+
 function createApp({ pool, uploadImage, deleteImage, config }) {
     if (!config.adminPassword) throw new Error("ADMIN_PASSWORD is not set. Refusing to start.");
     if (!config.sessionSecret) throw new Error("SESSION_SECRET is not set. Refusing to start.");
 
     const app = express();
     const ADMIN_PASSWORD = config.adminPassword;
+    const dbRetryDelayMs = config.dbRetryDelayMs ?? 2000;
+
+    // Reads only. Never use this for writes: a retried write could save a place twice.
+    async function readWithRetry(sql, params) {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                return await pool.query(sql, params);
+            } catch (err) {
+                if (attempt >= DB_READ_RETRIES || !RETRYABLE_DB_ERRORS.has(err.code)) throw err;
+                console.warn(`DB read failed (${err.code}), retry ${attempt + 1}/${DB_READ_RETRIES} in ${dbRetryDelayMs}ms`);
+                await new Promise((resolve) => setTimeout(resolve, dbRetryDelayMs));
+            }
+        }
+    }
 
     // Railway puts exactly one proxy in front of the app: trust that hop for client IP and HTTPS.
     app.set("trust proxy", 1);
@@ -166,7 +185,7 @@ function createApp({ pool, uploadImage, deleteImage, config }) {
                 LEFT JOIN restroom_translations t2 ON r.id = t2.restroom_id AND t2.language_code = 'en'
             `;
         
-            const [rows] = await pool.query(query, [safeLang]);
+            const [rows] = await readWithRetry(query, [safeLang]);
 
             // Map it to match what your frontend script.js expects
             const mappedData = rows.map(row => ({
@@ -197,7 +216,7 @@ function createApp({ pool, uploadImage, deleteImage, config }) {
             LEFT JOIN restroom_translations t ON r.id = t.restroom_id
             WHERE r.is_pending = ?
         `;
-        const [rows] = await pool.query(query, [isPendingStatus]);
+        const [rows] = await readWithRetry(query, [isPendingStatus]);
 
         // Group the flat SQL rows back into nice JSON objects for the admin UI
         const placesMap = {};
