@@ -1,9 +1,19 @@
 // === Imports ===
 const express = require("express");
-const cors = require("cors");
 const helmet = require("helmet");
 const fsSync = require("fs");
+const crypto = require("crypto");
 const rateLimit = require("express-rate-limit");
+const cookieSession = require("cookie-session");
+
+const SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+// Hash first so both buffers have the same length (timingSafeEqual requires it).
+function passwordMatches(given, expected) {
+    if (typeof given !== "string") return false;
+    const hash = (s) => crypto.createHash("sha256").update(s).digest();
+    return crypto.timingSafeEqual(hash(given), hash(expected));
+}
 
 // === Utility Helpers ===
 const CAMPUS_BOUNDS = { south: 13.812, north: 13.835, west: 100.020, east: 100.060 };
@@ -26,20 +36,49 @@ function checkAccessRole(accessText) {
 }
 
 function createApp({ pool, uploadImage, config }) {
+    if (!config.adminPassword) throw new Error("ADMIN_PASSWORD is not set. Refusing to start.");
+    if (!config.sessionSecret) throw new Error("SESSION_SECRET is not set. Refusing to start.");
+
     const app = express();
     const ADMIN_PASSWORD = config.adminPassword;
 
+    // Railway puts exactly one proxy in front of the app: trust that hop for client IP and HTTPS.
+    app.set("trust proxy", 1);
+
     // === Rate Limiting ===
     const submitLimiter = rateLimit({
-        windowMs: 15 * 60 * 1000, 
-        max: 10, 
+        windowMs: 15 * 60 * 1000,
+        max: 10,
         message: { error: "Too many submissions. Please try again later." }
+    });
+    const loginLimiter = rateLimit({
+        windowMs: 15 * 60 * 1000,
+        max: 5,
+        skipSuccessfulRequests: true, // only failed logins count
+        message: { success: false, error: "Too many failed logins. Please try again later." }
     });
 
     // === Middleware ===
-    app.use(cors());
     app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
     app.use(express.json());
+    app.use(cookieSession({
+        name: "admin_session",
+        secret: config.sessionSecret,
+        maxAge: SESSION_MAX_AGE_MS,
+        httpOnly: true,
+        sameSite: "strict",
+        secure: Boolean(config.secureCookies),
+    }));
+
+    // Cookie maxAge is only a hint to the browser; enforce the 2h limit on the server too.
+    function requireAdmin(req, res, next) {
+        const session = req.session;
+        if (session && session.admin && typeof session.loginAt === "number" && Date.now() - session.loginAt < SESSION_MAX_AGE_MS) {
+            return next();
+        }
+        req.session = null;
+        res.status(401).json({ error: "Unauthorized" });
+    }
 
     if (config.frontendPath && fsSync.existsSync(config.frontendPath)) {
         app.use(express.static(config.frontendPath));
@@ -53,9 +92,18 @@ function createApp({ pool, uploadImage, config }) {
         res.json({ mapsApiKey: config.mapsApiKey }); 
     });
 
-    app.post("/api/admin-login", (req, res) => {
-        if (req.body.password === ADMIN_PASSWORD) res.json({ success: true });
-        else res.status(401).json({ success: false, error: "Incorrect password" });
+    app.post("/api/admin-login", loginLimiter, (req, res) => {
+        if (passwordMatches(req.body?.password, ADMIN_PASSWORD)) {
+            req.session = { admin: true, loginAt: Date.now() };
+            res.json({ success: true });
+        } else {
+            res.status(401).json({ success: false, error: "Incorrect password" });
+        }
+    });
+
+    app.post("/api/logout", (req, res) => {
+        req.session = null;
+        res.json({ success: true });
     });
 
     // 🌟 1. GET ALL PLACES FOR THE CLIENT MAP
@@ -125,7 +173,7 @@ function createApp({ pool, uploadImage, config }) {
         return Object.values(placesMap);
     }
 
-    app.get("/api/pending", async (req, res) => {
+    app.get("/api/pending", requireAdmin, async (req, res) => {
         try { 
             res.json(await fetchAdminPlaces(true)); 
         } 
@@ -135,7 +183,7 @@ function createApp({ pool, uploadImage, config }) {
         }
     });
 
-    app.get("/api/all-places", async (req, res) => {
+    app.get("/api/all-places", requireAdmin, async (req, res) => {
         try { 
             res.json(await fetchAdminPlaces(false)); 
         } 
@@ -200,16 +248,14 @@ function createApp({ pool, uploadImage, config }) {
     });
 
     // 🌟 3. ADMIN ENDPOINTS
-    app.post("/api/approve", async (req, res) => {
-        if (req.body.password !== ADMIN_PASSWORD) return res.status(401).json({ error: "Unauthorized" });
+    app.post("/api/approve", requireAdmin, async (req, res) => {
         try {
             await pool.execute(`UPDATE restrooms SET is_pending = false WHERE id = ?`, [req.body.id]);
             res.status(200).json({ message: "Approved!" });
         } catch (err) { res.status(500).json({ error: "Server error during approval." }); }
     });
 
-    app.post("/api/reject", async (req, res) => {
-        if (req.body.password !== ADMIN_PASSWORD) return res.status(401).json({ error: "Unauthorized" });
+    app.post("/api/reject", requireAdmin, async (req, res) => {
         try {
             // Because we set ON DELETE CASCADE in the DB, this safely deletes the translations too!
             await pool.execute(`DELETE FROM restrooms WHERE id = ?`, [req.body.id]);
@@ -217,9 +263,7 @@ function createApp({ pool, uploadImage, config }) {
         } catch (err) { res.status(500).json({ error: "Server error during deletion." }); }
     });
 
-    app.post("/api/edit-place", uploadImage, async (req, res) => {
-        if (req.body.password !== ADMIN_PASSWORD) return res.status(401).json({ error: "Unauthorized" });
-    
+    app.post("/api/edit-place", requireAdmin, uploadImage, async (req, res) => {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -272,9 +316,7 @@ function createApp({ pool, uploadImage, config }) {
         }
     });
 
-    app.post("/api/admin-add-place", uploadImage, async (req, res) => {
-        if (req.body.password !== ADMIN_PASSWORD) return res.status(401).json({ error: "Unauthorized" });
-    
+    app.post("/api/admin-add-place", requireAdmin, uploadImage, async (req, res) => {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();

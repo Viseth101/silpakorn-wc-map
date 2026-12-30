@@ -42,6 +42,8 @@ const app = createApp({
     uploadImage: upload.single('image'),
     config: {
         adminPassword: process.env.ADMIN_PASSWORD,
+        sessionSecret: process.env.SESSION_SECRET,
+        secureCookies: process.env.NODE_ENV === "production",
         mapsApiKey: process.env.GOOGLE_API_KEY,
         frontendPath: process.env.FRONTEND_PATH ? path.resolve(process.env.FRONTEND_PATH) : path.join(__dirname, "..", "Frontend"),
     },

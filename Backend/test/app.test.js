@@ -21,9 +21,19 @@ function fakePool({ rows = [] } = {}) {
     return { pool, calls };
 }
 
-function makeApp(pool) {
-    // Memory storage instead of Cloudinary; still parses the multipart body like the real one.
-    return createApp({ pool, uploadImage: multer().single("image"), config: { adminPassword: "test-pw" } });
+const TEST_CONFIG = { adminPassword: "test-pw", sessionSecret: "test-session-secret" };
+
+// Memory storage instead of Cloudinary; still parses the multipart body like the real one.
+function makeApp(pool, uploadImage = multer().single("image")) {
+    return createApp({ pool, uploadImage, config: TEST_CONFIG });
+}
+
+// Upload middleware that records whether it ran.
+function spyUpload() {
+    const real = multer().single("image");
+    const spy = (req, res, next) => { spy.calls++; real(req, res, next); };
+    spy.calls = 0;
+    return spy;
 }
 
 test("GET /wc returns the public map list in the requested language", async () => {
@@ -82,4 +92,142 @@ test("POST /api/submit-place rejects a place outside campus", async () => {
     assert.deepEqual(res.body, { error: "Invalid or out of bounds coordinates." });
     assert.equal(calls.execute.length, 0);
     assert.deepEqual(calls.tx, ["begin", "rollback", "release"]);
+});
+
+// ==========================================
+// Admin auth: the behaviour we want (expected to fail until fixed)
+// ==========================================
+
+test("admin lists return 401 without a login", async (t) => {
+    for (const route of ["/api/pending", "/api/all-places"]) {
+        await t.test(`GET ${route}`, async () => {
+            const { pool, calls } = fakePool();
+            await request(makeApp(pool)).get(route).expect(401);
+            assert.equal(calls.query.length, 0, "must not touch the database");
+        });
+    }
+});
+
+test("admin write routes return 401 without a login", async (t) => {
+    const jsonRoutes = ["/api/approve", "/api/reject"];
+    const multipartRoutes = ["/api/edit-place", "/api/admin-add-place"];
+
+    for (const route of [...jsonRoutes, ...multipartRoutes]) {
+        await t.test(`POST ${route} with no body`, async () => {
+            const { pool, calls } = fakePool();
+            await request(makeApp(pool)).post(route).expect(401);
+            assert.equal(calls.execute.length, 0);
+            assert.equal(calls.tx.length, 0);
+        });
+    }
+    for (const route of jsonRoutes) {
+        await t.test(`POST ${route} with a body but no password`, async () => {
+            const { pool, calls } = fakePool();
+            await request(makeApp(pool)).post(route).send({ id: 1 }).expect(401);
+            assert.equal(calls.execute.length, 0);
+        });
+    }
+    for (const route of multipartRoutes) {
+        await t.test(`POST ${route} with a form but no password`, async () => {
+            const { pool, calls } = fakePool();
+            await request(makeApp(pool)).post(route)
+                .field("id", "1").field("names", JSON.stringify({ en: "X" }))
+                .field("lat", "13.8188").field("lng", "100.0402")
+                .expect(401);
+            assert.equal(calls.execute.length, 0);
+            assert.equal(calls.tx.length, 0);
+        });
+    }
+});
+
+test("a request without a login never uploads an image", async (t) => {
+    for (const route of ["/api/edit-place", "/api/admin-add-place"]) {
+        await t.test(`POST ${route}`, async () => {
+            const { pool } = fakePool();
+            const upload = spyUpload();
+            await request(makeApp(pool, upload)).post(route)
+                .field("id", "1").field("names", JSON.stringify({ en: "X" }))
+                .field("lat", "13.8188").field("lng", "100.0402")
+                .attach("image", Buffer.from("fake-jpeg"), "photo.jpg")
+                .expect(401);
+            assert.equal(upload.calls, 0, "upload middleware ran before the login check");
+        });
+    }
+});
+
+test("too many wrong admin passwords returns 429", async () => {
+    const agent = request(makeApp(fakePool().pool));
+    for (let i = 1; i <= 5; i++) {
+        await agent.post("/api/admin-login").send({ password: `wrong-${i}` }).expect(401);
+    }
+    await agent.post("/api/admin-login").send({ password: "wrong-6" }).expect(429);
+});
+
+test("createApp refuses to start without ADMIN_PASSWORD or SESSION_SECRET", async (t) => {
+    const { pool } = fakePool();
+    const cases = {
+        "adminPassword missing": { sessionSecret: "s" },
+        "adminPassword empty": { adminPassword: "", sessionSecret: "s" },
+        "sessionSecret missing": { adminPassword: "p" },
+        "sessionSecret empty": { adminPassword: "p", sessionSecret: "" },
+    };
+    for (const [name, config] of Object.entries(cases)) {
+        await t.test(name, () => {
+            assert.throws(() => createApp({ pool, uploadImage: multer().single("image"), config }));
+        });
+    }
+});
+
+// ==========================================
+// Admin session
+// ==========================================
+
+async function loginCookies(app) {
+    const res = await request(app).post("/api/admin-login").send({ password: TEST_CONFIG.adminPassword }).expect(200);
+    return res.headers["set-cookie"];
+}
+
+test("login sets an HttpOnly, SameSite=Strict session cookie and unlocks admin routes", async () => {
+    const app = makeApp(fakePool().pool);
+    const cookies = await loginCookies(app);
+
+    const session = cookies.find((c) => c.startsWith("admin_session="));
+    assert.ok(session, "session cookie set");
+    assert.match(session, /httponly/i);
+    assert.match(session, /samesite=strict/i);
+    assert.doesNotMatch(session, /secure/i, "not Secure outside production");
+
+    await request(app).get("/api/pending").set("Cookie", cookies).expect(200);
+});
+
+test("Secure cookie when secureCookies is on (production behind Railway's HTTPS proxy)", async () => {
+    const app = createApp({ pool: fakePool().pool, uploadImage: multer().single("image"), config: { ...TEST_CONFIG, secureCookies: true } });
+    const res = await request(app).post("/api/admin-login")
+        .set("X-Forwarded-Proto", "https")
+        .send({ password: TEST_CONFIG.adminPassword })
+        .expect(200);
+    assert.match(res.headers["set-cookie"].find((c) => c.startsWith("admin_session=")), /secure/i);
+});
+
+test("a wrong password does not create a session", async () => {
+    const app = makeApp(fakePool().pool);
+    const res = await request(app).post("/api/admin-login").send({ password: "nope" }).expect(401);
+    assert.equal(res.headers["set-cookie"], undefined);
+});
+
+test("the server rejects a session older than 2 hours, even if the cookie is resent", async (t) => {
+    const app = makeApp(fakePool().pool);
+    const cookies = await loginCookies(app);
+
+    const now = Date.now();
+    t.mock.method(Date, "now", () => now + 2 * 60 * 60 * 1000 + 1000);
+    await request(app).get("/api/pending").set("Cookie", cookies).expect(401);
+});
+
+test("logout ends the session", async () => {
+    const agent = request.agent(makeApp(fakePool().pool));
+    await agent.post("/api/admin-login").send({ password: TEST_CONFIG.adminPassword }).expect(200);
+    await agent.get("/api/pending").expect(200);
+    await agent.post("/api/logout").expect(200);
+    await agent.get("/api/pending").expect(401);
 });
